@@ -71,6 +71,7 @@ void AccumulatorStack::reset() noexcept {
     new (&accumulators[0].dirtyPawnPairs) DirtyPawnPairs;
     accumulators[0].key = 1;  // no move leads to the root, the key only has to differ from zero
     size                = 1;
+    base                = 0;
 
     // Also the accumulations of an earlier search, as the network may have changed
     for (auto& st : accumulators)
@@ -88,8 +89,23 @@ Dirties& AccumulatorStack::push(const Position& pos) noexcept {
 }
 
 void AccumulatorStack::pop() noexcept {
-    assert(size > 1);
+    assert(size > base + 1);
     size--;
+}
+
+usize AccumulatorStack::rebase() noexcept {
+    assert(size < MaxSize);
+    const usize previousBase = base;
+    base                     = size++;
+    accumulators[base].key   = 1;  // as for the root, see reset()
+    accumulators[base].computedKey.fill(0);
+    return previousBase;
+}
+
+void AccumulatorStack::unrebase(usize previousBase) noexcept {
+    assert(size == base + 1);
+    size = base;
+    base = previousBase;
 }
 
 void AccumulatorStack::evaluate(const Position&           pos,
@@ -138,7 +154,7 @@ usize AccumulatorStack::find_last_usable_accumulator(Color perspective,
                                                      usize idx) const noexcept {
 
     // All traversed states must use the same block.
-    for (usize curr_idx = idx; curr_idx > 0; curr_idx--)
+    for (usize curr_idx = idx; curr_idx > base; curr_idx--)
     {
         if (accumulators[curr_idx].computed(perspective))
             return curr_idx;
@@ -152,7 +168,7 @@ usize AccumulatorStack::find_last_usable_accumulator(Color perspective,
             return curr_idx;
     }
 
-    return 0;
+    return base;
 }
 
 void AccumulatorStack::forward_update_incremental(Color                     perspective,
@@ -820,7 +836,7 @@ bool AccumulatorStack::try_hybrid_update(Color                     perspective,
 
     constexpr int MIN_PC_COUNT_HYBRID = 15;
 
-    if (idx == 0 || pos.count<ALL_PIECES>() < MIN_PC_COUNT_HYBRID)
+    if (idx == base || pos.count<ALL_PIECES>() < MIN_PC_COUNT_HYBRID)
         return false;
 
     auto&       target     = accumulators[idx];

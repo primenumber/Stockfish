@@ -26,6 +26,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -56,6 +57,8 @@ class OptionsMap;
 namespace Eval::NNUE {
 class Network;
 }
+
+class MovePicker;
 
 namespace Search {
 
@@ -287,6 +290,54 @@ class SearchManager {
     const UpdateContext& updates;
 };
 
+// The properties of a split node that do not change while it is searched
+struct SplitNode {
+    bool  pvNode, rootNode, cutNode, improving, ttCapture, hasTtMove;
+    Value beta, eval, ttValue;
+    Depth ttDepth;
+    int   correctionValue;
+};
+
+// A node whose remaining moves are shared among the threads of a team (Young Brothers Wait
+// Concept). A node is split after its first move has been searched without a beta cutoff.
+struct SplitPoint {
+    static constexpr int StackBefore = 7, StackAfter = 2;
+
+    struct Entry {
+        Move move;
+        int  moveCount;
+    };
+
+    // Written by the owner before the split point is opened, and constant until it is closed
+    Position    pos;
+    Stack       stack[StackBefore + 1 + StackAfter];  // (ss - 7) .. (ss + 2)
+    PVMoves     lastIterationIdxPV;                   // Only of PV nodes
+    Worker*     owner;
+    SplitPoint* parent;
+    SplitNode   node;
+    Depth       rootDepth;
+    int         nmpMinPly, moveCnt;
+    bool        canPrune, firstLoss;
+    Value       firstAlpha;
+    Depth       firstDepth;
+    Entry       moves[MAX_MOVES];
+
+    // Protected by the mutex
+    alignas(64) std::mutex mutex;
+    bool                open = false;  // Other threads may join
+    int                 next, selDepth;
+    Depth               depth;
+    Value               alpha, bestValue;
+    Move                bestMove;
+    bool                newPv;
+    PVMoves             pv;
+    ValueList<Move, 32> quietsSearched, capturesSearched;
+
+    // Modified with the mutex locked, but read without it
+    std::atomic<int>  helpers{0};
+    std::atomic<bool> cutoff{false};
+};
+
 // Search::Worker is the class that does the actual search.
 // It is instantiated once per thread, and it is responsible for keeping track
 // of the search history, and storing data required for the search.
@@ -303,6 +354,9 @@ class Worker {
     void start_searching();
 
     bool is_mainthread() const { return threadIdx == 0; }
+
+    void set_team(usize size, Depth minSplitDepth);
+    bool is_team_leader() const { return threadIdx == teamFirst; }
 
     void ensure_network_replicated();
 
@@ -337,6 +391,47 @@ class Worker {
     Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta);
 
     int reduction(bool i, Depth d, int mn) const;
+
+    // Team search
+    struct SplitMove {
+        Move  move;
+        int   moveCount;
+        Value alpha, bestValue;
+        Depth depth;
+    };
+
+    bool        can_split(Depth depth) const;
+    SplitPoint* open_split(Position&        pos,
+                           Stack*           ss,
+                           MovePicker&      mp,
+                           const SplitNode& node,
+                           Value            alpha,
+                           Value&           bestValue,
+                           Move             bestMove,
+                           Depth            depth,
+                           int&             moveCount);
+    void        finish_split(SplitPoint& sp, Position& pos, Stack* ss);
+    bool        take_move(SplitPoint& sp, SplitMove& sm);
+    bool        prune_move(const Position&  pos,
+                           const Stack*     ss,
+                           const SplitNode& node,
+                           Move             move,
+                           int              moveCount,
+                           Depth            depth,
+                           Value            alpha,
+                           Value&           bestValue);
+    void        search_split_moves(SplitPoint& sp, Position& pos, Stack* ss, SplitMove sm);
+    bool        search_split_move(SplitPoint&      sp,
+                                  Position&        pos,
+                                  Stack*           ss,
+                                  PVMoves&         pv,
+                                  const SplitMove& sm,
+                                  Value&           value);
+    SplitPoint* find_split(const SplitPoint* under, SplitMove& sm);
+    void        help(SplitPoint& sp, const SplitMove& sm);
+    void        help_team();
+    bool        cutoff_above() const;
+    u64         team_nodes() const;
 
     // Pointer to the search manager, only allowed to be called by the main thread
     SearchManager* main_manager() const {
@@ -378,6 +473,21 @@ class Worker {
     // Used by NNUE
     Eval::NNUE::AccumulatorStack  accumulatorStack;
     Eval::NNUE::AccumulatorCaches refreshTable;
+
+    // The teammates are the threads teamFirst .. teamLast - 1
+    static constexpr int MaxSplits = 8, MaxNestedHelp = 4;
+
+    usize       teamFirst = 0, teamLast = 1, teamIdx = 0, teamCount = 1;
+    Depth       splitDepth  = MAX_PLY;
+    SplitPoint* activeSplit = nullptr;  // The innermost split point that we are searching under
+    int         splitCount = 0, nestedHelp = 0;
+
+    std::array<SplitPoint, MaxSplits>   splitPoints;
+    std::array<Position, MaxNestedHelp> helpPositions;  // Too large for the stack
+
+    // Bit i is set while splitPoints[i] may have moves left. On its own cache line, as idle
+    // teammates poll it.
+    alignas(64) std::atomic<u32> openSplits{0};
 
     friend class Stockfish::ThreadPool;
     friend class SearchManager;

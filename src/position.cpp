@@ -1845,6 +1845,28 @@ void Position::copy_state_infos(const Position& other) {
     st       = &stateInfos[stateIdx];
 }
 
+void Position::copy_for_split(const Position& other) {
+    board     = other.board;
+    byTypeBB  = other.byTypeBB;
+    byColorBB = other.byColorBB;
+    std::memcpy(pieceCount, other.pieceCount, sizeof(pieceCount));
+    std::memcpy(castlingRightsMask, other.castlingRightsMask, sizeof(castlingRightsMask));
+    std::memcpy(castlingRookSquare, other.castlingRookSquare, sizeof(castlingRookSquare));
+    std::memcpy(castlingPath, other.castlingPath, sizeof(castlingPath));
+    gamePly    = other.gamePly;
+    sideToMove = other.sideToMove;
+    chess960   = other.chess960;
+    stateIdx   = other.stateIdx;
+    st         = &stateInfos[stateIdx];
+
+    // Repetitions are only looked for within the window
+    for (int i = 0; i <= other.st->repWindow; ++i)
+    {
+        const int idx   = (stateIdx - i) & (MAX_HIST - 1);
+        stateInfos[idx] = other.stateInfos[idx];
+    }
+}
+
 
 bool Position::material_key_is_ok() const { return compute_material_key() == st->materialKey; }
 

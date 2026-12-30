@@ -177,6 +177,9 @@ class Position {
 
     void copy_state_infos(const Position& other);
 
+    // Copies the board and only the states that the search below this position can look at
+    void copy_for_split(const Position& other);
+
     void put_piece(Piece pc, Square s, DirtyThreats* const dts = nullptr);
     void remove_piece(Square s, DirtyThreats* const dts = nullptr);
     void swap_piece(Square s, Piece pc, DirtyThreats* const dts = nullptr);

@@ -111,6 +111,11 @@ class AccumulatorStack {
     Dirties& push(const Position& pos) noexcept;
     void     pop() noexcept;
 
+    // Used when a thread helps to search a position of another thread. The states below the
+    // current one are kept, but are not used until unrebase() is called with the returned value.
+    usize rebase() noexcept;
+    void  unrebase(usize previousBase) noexcept;
+
     void evaluate(const Position&           pos,
                   const FeatureTransformer& featureTransformer,
                   // Silence spurious warning on GCC 10
@@ -162,6 +167,7 @@ class AccumulatorStack {
 
     std::array<AccumulatorState, MaxSize> accumulators;
     usize                                 size = 1;
+    usize                                 base = 0;
 };
 
 }  // namespace Stockfish::Eval::NNUE

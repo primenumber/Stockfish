@@ -90,6 +90,13 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
           return thread_allocation_information_as_string();
       }));
 
+    // Threads are divided into teams of this size. The teams run as lazy SMP workers, and the
+    // threads of a team share the work of one search by splitting nodes (YBWC). 1 is lazy SMP.
+    options.add("TeamSize", Option(4, 1, 64));
+
+    // Nodes of a smaller depth are not split
+    options.add("TeamSplitDepth", Option(8, 4, 64));
+
     options.add(  //
       "Hash", Option(16, 1, MaxHashMB, [this](const Option& o) {
           if (dirty || tt.size() != usize(o))

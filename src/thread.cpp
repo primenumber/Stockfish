@@ -314,6 +314,7 @@ void ThreadPool::start_thinking(const OptionsMap&  options,
     {
         th->run_custom_job([&]() {
             th->worker->limits = limits;
+            th->worker->set_team(options["TeamSize"], options["TeamSplitDepth"]);
             th->worker->nodes = th->worker->tbHits = th->worker->bestMoveChanges = 0;
             th->worker->nmpMinPly                                                = 0;
             th->worker->rootDepth                                                = 0;
@@ -338,15 +339,21 @@ Thread* ThreadPool::get_best_thread() const {
     std::unordered_map<Move, i64, Move::MoveHash> votes(
       2 * std::min(size(), bestThread->worker->rootMoves.size()));
 
+    // Only the leaders of the teams have searched from the root
     for (auto&& th : threads)
-        minScore = std::min(minScore, th->worker->rootMoves[0].score);
+        if (th->worker->is_team_leader())
+            minScore = std::min(minScore, th->worker->rootMoves[0].score);
 
     // Vote according to score, and select the best thread
     for (auto&& th : threads)
-        votes[th->worker->rootMoves[0].pv[0]] += th->worker->rootMoves[0].score - minScore + 14;
+        if (th->worker->is_team_leader())
+            votes[th->worker->rootMoves[0].pv[0]] += th->worker->rootMoves[0].score - minScore + 14;
 
     for (auto&& th : threads)
     {
+        if (!th->worker->is_team_leader())
+            continue;
+
         const auto& bestThreadMove = bestThread->worker->rootMoves[0];
         const auto& newThreadMove  = th->worker->rootMoves[0];
 
