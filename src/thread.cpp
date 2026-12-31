@@ -314,7 +314,8 @@ void ThreadPool::start_thinking(const OptionsMap&  options,
     {
         th->run_custom_job([&]() {
             th->worker->limits = limits;
-            th->worker->set_team(options["TeamSize"], options["TeamSplitDepth"]);
+            th->worker->set_team(options["TeamSize"], options["TeamSplitDepth"],
+                                 bool(options["TeamEarlyPV"]), bool(options["TeamEarlyAll"]));
             th->worker->nodes = th->worker->tbHits = th->worker->bestMoveChanges = 0;
             th->worker->nmpMinPly                                                = 0;
             th->worker->rootDepth                                                = 0;

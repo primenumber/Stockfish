@@ -1252,6 +1252,30 @@ moves_loop:  // When in check, search starts here
 
     int moveCount = 0;
 
+    SplitPoint* earlySplit     = nullptr;
+    int         earlyMoveCount = 1;
+
+    // Takes over what has been found by a split point of this node
+    auto take_results = [&](const SplitPoint& sp) {
+        alpha     = sp.alpha;
+        depth     = sp.depth;
+        bestValue = sp.bestValue;
+        bestMove  = sp.bestMove;
+
+        if (sp.newPv)
+            *ss->pv = sp.pv;
+
+        if (sp.cutoff)
+            ++ss->cutoffCnt;
+
+        for (Move m : sp.quietsSearched)
+            if (quietsSearched.size() < SEARCHEDLIST_CAPACITY)
+                quietsSearched.push_back(m);
+        for (Move m : sp.capturesSearched)
+            if (capturesSearched.size() < SEARCHEDLIST_CAPACITY)
+                capturesSearched.push_back(m);
+    };
+
     // Step 14. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
     while ((move = mp.next_move()) != Move::none())
@@ -1440,6 +1464,31 @@ moves_loop:  // When in check, search starts here
                 extension = -3;
         }
 
+        // Let the team search the other moves already during the first one, where nothing is
+        // expected to cut off. In a PV node this pays only if we know well which value the first
+        // move will have. It is then assumed to raise alpha to it, and to reduce the depth.
+        if (moveCount == 1 && !excludedMove && !is_decisive(alpha)
+            && (PvNode ? earlyPv && ttData.bound == BOUND_EXACT && is_valid(ttData.value)
+                           && !is_decisive(ttData.value) && ttData.value > alpha
+                           && ttData.value < beta - 1
+                       : allNode && earlyAll))
+        {
+            const Depth d = PvNode && depth > 3 && depth < 12 ? depth - 3 : depth;
+
+            if (can_split(d))
+            {
+                const SplitNode node{PvNode,       rootNode,          cutNode,        improving,
+                                     ttCapture,    bool(ttData.move), beta,           eval,
+                                     ttData.value, ttData.depth,      correctionValue};
+
+                const Value assumed = PvNode ? ttData.value : alpha;
+                Value       best    = assumed;
+
+                earlySplit = open_split(pos, ss, mp, node, assumed, best, Move::none(), d,
+                                        earlyMoveCount, true);
+            }
+        }
+
         u64 nodeCount = rootNode ? team_nodes() : 0;
 
         // Step 17. Make the move
@@ -1578,13 +1627,33 @@ moves_loop:  // When in check, search starts here
         // and we return immediately without updating the best move,
         // principal variation or transposition table.
         if (threads.stop.load(std::memory_order_relaxed) || cutoff_above())
-            return VALUE_ZERO;
+        {
+            if (!earlySplit)
+                return VALUE_ZERO;
+
+            // Only a cutoff by another move of this node leaves us with a result
+            finish_split(*earlySplit, pos, ss);
+
+            if (threads.stop.load(std::memory_order_relaxed) || cutoff_above())
+                return VALUE_ZERO;
+
+            moveCount = earlyMoveCount;
+            take_results(*earlySplit);
+            break;
+        }
 
         if (rootNode)
         {
             RootMove& rm = *std::find(rootMoves.begin(), rootMoves.end(), move);
 
-            rm.update_statistics(value, team_nodes() - nodeCount);
+            u64 effort = team_nodes() - nodeCount;
+            if (earlySplit)
+            {
+                std::lock_guard<std::mutex> lk(earlySplit->mutex);
+                effort -= std::min(effort, earlySplit->nodes);
+            }
+
+            rm.update_statistics(value, effort);
 
             // PV move or new best move?
             if (moveCount == 1 || value > alpha)
@@ -1636,6 +1705,8 @@ moves_loop:  // When in check, search starts here
                 {
                     // (*Scaler) Infrequent and small updates scale well
                     ss->cutoffCnt += (extension < 2) || PvNode;
+                    if (earlySplit)
+                        cancel_split(*earlySplit, pos, ss);
                     break;  // Fail high
                 }
             }
@@ -1647,14 +1718,46 @@ moves_loop:  // When in check, search starts here
             (capture ? capturesSearched : quietsSearched).push_back(move);
 
         // Share the remaining moves with the team
-        if (can_split(depth) && (PvNode || !bestMove) && !excludedMove)
+        if (earlySplit || (can_split(depth) && (PvNode || !bestMove) && !excludedMove))
         {
-            const SplitNode node{PvNode,    rootNode,     cutNode,      improving,
-                                 ttCapture, bool(ttData.move), beta,    eval,
-                                 ttData.value, ttData.depth, correctionValue};
+            const SplitNode node{PvNode,       rootNode,          cutNode,        improving,
+                                 ttCapture,    bool(ttData.move), beta,           eval,
+                                 ttData.value, ttData.depth,      correctionValue};
 
-            SplitPoint* sp =
-              open_split(pos, ss, mp, node, alpha, bestValue, bestMove, depth, moveCount);
+            SplitPoint* sp;
+
+            if (earlySplit && depth == earlySplit->firstDepth && alpha >= earlySplit->firstAlpha)
+            {
+                sp        = earlySplit;
+                moveCount = earlyMoveCount;
+                join_first_move(*sp, alpha, bestValue, bestMove);
+            }
+            else if (earlySplit)
+            {
+                // The assumptions were wrong: begin again with all of the moves
+                SplitPoint::Entry list[MAX_MOVES];
+                int               listCnt = 0;
+
+                cancel_split(*earlySplit, pos, ss);
+
+                if (threads.stop.load(std::memory_order_relaxed) || cutoff_above())
+                    return VALUE_ZERO;
+
+                for (int i = 0; i < earlySplit->firstCnt; ++i)
+                    list[listCnt++] = earlySplit->moves[i];
+                for (int i = 0; i < earlySplit->prunedCnt; ++i)
+                    list[listCnt++] = earlySplit->pruned[i];
+                std::sort(list, list + listCnt,
+                          [](const auto& a, const auto& b) { return a.moveCount < b.moveCount; });
+
+                sp = open_split(pos, ss, mp, node, alpha, bestValue, bestMove, depth, moveCount,
+                                false, list, listCnt);
+                moveCount = earlyMoveCount;
+            }
+            else
+                sp = open_split(pos, ss, mp, node, alpha, bestValue, bestMove, depth, moveCount,
+                                false);
+
             if (!sp)
                 break;  // There were no moves left
 
@@ -1663,23 +1766,7 @@ moves_loop:  // When in check, search starts here
             if (threads.stop.load(std::memory_order_relaxed) || cutoff_above())
                 return VALUE_ZERO;
 
-            alpha     = sp->alpha;
-            depth     = sp->depth;
-            bestValue = sp->bestValue;
-            bestMove  = sp->bestMove;
-
-            if (sp->newPv)
-                *ss->pv = sp->pv;
-
-            if (sp->cutoff)
-                ++ss->cutoffCnt;
-
-            for (Move m : sp->quietsSearched)
-                if (quietsSearched.size() < SEARCHEDLIST_CAPACITY)
-                    quietsSearched.push_back(m);
-            for (Move m : sp->capturesSearched)
-                if (capturesSearched.size() < SEARCHEDLIST_CAPACITY)
-                    capturesSearched.push_back(m);
+            take_results(*sp);
             break;
         }
     }
@@ -2013,7 +2100,12 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 // threads of a team have no search of their own: they take moves from the split points that their
 // teammates have opened.
 
-void Search::Worker::set_team(usize size, Depth minSplitDepth) {
+void Search::Worker::set_team(usize size,
+                              Depth minSplitDepth,
+                              bool  splitEarlyPv,
+                              bool  splitEarlyAll) {
+    earlyPv    = splitEarlyPv;
+    earlyAll   = splitEarlyAll;
     teamFirst  = threadIdx - threadIdx % size;
     teamLast   = std::min(teamFirst + size, threads.size());
     teamIdx    = threadIdx / size;
@@ -2045,16 +2137,20 @@ bool Search::Worker::cutoff_above() const {
 
 // Collects the moves that are left in a node, without the ones that are pruned right away: most of
 // the late moves are, and handing them out would cost more than it takes to prune them. moveCount
-// and bestValue are updated. Returns nullptr if no moves are left.
-SplitPoint* Search::Worker::open_split(Position&        pos,
-                                       Stack*           ss,
-                                       MovePicker&      mp,
-                                       const SplitNode& node,
-                                       Value            alpha,
-                                       Value&           bestValue,
-                                       Move             bestMove,
-                                       Depth            depth,
-                                       int&             moveCount) {
+// and bestValue are updated. Returns nullptr if no moves are left, unless the split is an early one.
+// The moves are taken from the list if there is one, and otherwise from mp.
+SplitPoint* Search::Worker::open_split(Position&                pos,
+                                       Stack*                   ss,
+                                       MovePicker&              mp,
+                                       const SplitNode&         node,
+                                       Value                    alpha,
+                                       Value&                   bestValue,
+                                       Move                     bestMove,
+                                       Depth                    depth,
+                                       int&                     moveCount,
+                                       bool                     early,
+                                       const SplitPoint::Entry* list,
+                                       int                      listCnt) {
 
     SplitPoint& sp = splitPoints[splitCount];
 
@@ -2062,32 +2158,48 @@ SplitPoint* Search::Worker::open_split(Position&        pos,
 
     const bool canPrune = !node.rootNode && pos.non_pawn_material(pos.side_to_move());
 
-    sp.moveCnt = 0;
-    for (Move m; (m = mp.next_move()) != Move::none();)
+    sp.moveCnt = sp.redoCnt = sp.prunedCnt = 0;
+    sp.earlyBest                           = -VALUE_INFINITE;
+    Value& best                            = early ? sp.earlyBest : bestValue;
+
+    for (int i = 0;; ++i)
     {
-        if (node.rootNode
-            && !std::count(rootMoves.begin() + pvIdx, rootMoves.begin() + pvLast, m))
+        const Move m = !list ? mp.next_move() : i < listCnt ? list[i].move : Move::none();
+        if (!m)
+            break;
+
+        if (node.rootNode && !std::count(rootMoves.begin() + pvIdx, rootMoves.begin() + pvLast, m))
             continue;
 
         ++moveCount;
 
         if (canPrune && !is_loss(bestValue))
         {
-            if (moveCount >= (3 + depth * depth) / (2 - node.improving))
+            const int limit = (3 + depth * depth) / (2 - node.improving);
+
+            // An early split must not lose the moves, as they are needed if the first one loses
+            if (!early && !list && moveCount >= limit)
                 mp.skip_quiet_moves();
 
-            if (prune_move(pos, ss, node, m, moveCount, depth, alpha, bestValue))
+            if (((early || list) && moveCount > limit && !ss->inCheck && !pos.capture_stage(m))
+                || prune_move(pos, ss, node, m, moveCount, depth, alpha, best))
+            {
+                if (early)
+                    sp.pruned[sp.prunedCnt++] = {m, moveCount};
                 continue;
+            }
         }
 
         sp.moves[sp.moveCnt++] = {m, moveCount};
     }
 
-    if (!sp.moveCnt)
+    if (!sp.moveCnt && !early)
         return nullptr;
 
     // With a single move there is nothing to share
-    const bool share = sp.moveCnt > 1;
+    const bool share = sp.moveCnt > !early;
+
+    sp.firstCnt = sp.moveCnt;
 
     if (share)
     {
@@ -2106,10 +2218,12 @@ SplitPoint* Search::Worker::open_split(Position&        pos,
     sp.canPrune   = canPrune;
     sp.firstAlpha = alpha;
     sp.firstDepth = depth;
-    sp.firstLoss  = is_loss(bestValue);
 
     std::lock_guard<std::mutex> lk(sp.mutex);
 
+    sp.firstLoss = is_loss(bestValue);
+    sp.early     = early;
+    sp.nodes     = 0;
     sp.next      = 0;
     sp.alpha     = alpha;
     sp.depth     = depth;
@@ -2128,6 +2242,48 @@ SplitPoint* Search::Worker::open_split(Position&        pos,
     activeSplit = &sp;
     ++splitCount;
     return &sp;
+}
+
+// Closes our own split point without searching the moves that are left
+void Search::Worker::cancel_split(SplitPoint& sp, Position& pos, Stack* ss) {
+    {
+        std::lock_guard<std::mutex> lk(sp.mutex);
+        sp.cutoff.store(true, std::memory_order_relaxed);
+    }
+    finish_split(sp, pos, ss);
+}
+
+// Tells an early split point the result of the first move, which has not produced a cutoff
+void Search::Worker::join_first_move(SplitPoint& sp, Value alpha, Value bestValue, Move bestMove) {
+
+    std::lock_guard<std::mutex> lk(sp.mutex);
+
+    sp.early = false;
+
+    if (sp.cutoff.load(std::memory_order_relaxed))
+        return;
+
+    sp.alpha     = alpha;
+    sp.bestValue = std::max(bestValue, sp.earlyBest);
+    sp.bestMove  = bestMove;
+    sp.firstLoss = is_loss(sp.bestValue);
+
+    // The moves that have to be searched again come first, as they are the most promising ones.
+    // Nothing may be pruned as long as all moves lose.
+    std::sort(sp.redo, sp.redo + sp.redoCnt,
+              [](const auto& a, const auto& b) { return a.moveCount < b.moveCount; });
+    for (int i = sp.next; i < sp.moveCnt; ++i)
+        sp.redo[sp.redoCnt++] = sp.moves[i];
+    if (sp.firstLoss)
+        for (int i = 0; i < sp.prunedCnt; ++i)
+            sp.redo[sp.redoCnt++] = sp.pruned[i];
+
+    std::copy(sp.redo, sp.redo + sp.redoCnt, sp.moves);
+    sp.moveCnt = sp.redoCnt;
+    sp.next    = 0;
+
+    if (sp.open && sp.moveCnt)
+        openSplits.fetch_or(1U << (&sp - splitPoints.data()), std::memory_order_relaxed);
 }
 
 // Searches the moves of our own split point together with the helpers, and closes it
@@ -2185,6 +2341,7 @@ bool Search::Worker::take_move(SplitPoint& sp, SplitMove& sm) {
     sm.alpha     = sp.alpha;
     sm.bestValue = sp.bestValue;
     sm.depth     = sp.depth;
+    sm.recheck   = sp.alpha != sp.firstAlpha || sp.depth != sp.firstDepth || sp.firstLoss;
 
     if (++sp.next == sp.moveCnt && sp.open)
         sp.owner->openSplits.fetch_and(~(1U << (&sp - sp.owner->splitPoints.data())),
@@ -2203,13 +2360,34 @@ void Search::Worker::search_split_moves(SplitPoint& sp, Position& pos, Stack* ss
         const bool capture   = pos.capture_stage(sm.move);
         const u64  nodeCount = nodes;
         Value      value     = -VALUE_INFINITE;
-        const bool searched  = search_split_move(sp, pos, ss, pv, sm, value);
+        bool       redo      = false;
+        const bool searched  = search_split_move(sp, pos, ss, pv, sm, value, redo);
 
         std::lock_guard<std::mutex> lk(sp.mutex);
 
         // The score cannot be trusted after a cutoff here or above
         if (threads.stop.load(std::memory_order_relaxed) || cutoff_above())
             return;
+
+        sp.nodes += nodes - nodeCount;
+
+        if (redo || (sp.early && searched && value > sp.alpha && value < sp.node.beta))
+        {
+            if (!sp.early)
+            {
+                // The first move has been finished in the meantime
+                sm.alpha     = sp.alpha;
+                sm.bestValue = sp.bestValue;
+                sm.depth     = sp.depth;
+                sm.recheck   = true;
+                continue;
+            }
+
+            sp.redo[sp.redoCnt++] = {sm.move, sm.moveCount};
+            if (!take_move(sp, sm))
+                return;
+            continue;
+        }
 
         // Step 22 of search(). Another thread may have raised alpha since we took the move.
         if (searched && sp.node.rootNode)
@@ -2230,6 +2408,7 @@ void Search::Worker::search_split_moves(SplitPoint& sp, Position& pos, Stack* ss
         }
 
         sp.bestValue = std::max(sp.bestValue, value);
+        sp.earlyBest = std::max(sp.earlyBest, value);
 
         if (searched && value > sp.alpha)
         {
@@ -2338,7 +2517,8 @@ bool Search::Worker::search_split_move(SplitPoint&      sp,
                                        Stack*           ss,
                                        PVMoves&         pv,
                                        const SplitMove& sm,
-                                       Value&           value) {
+                                       Value&           value,
+                                       bool&            redo) {
 
     const SplitNode& node      = sp.node;
     const bool       allNode   = !node.pvNode && !node.cutNode;
@@ -2351,8 +2531,7 @@ bool Search::Worker::search_split_move(SplitPoint&      sp,
 
     // The owner has already pruned with the values at the time of the split. Those of a PV node
     // may have changed, and nothing was pruned while the best score was a loss.
-    if (sp.canPrune && !is_loss(sm.bestValue)
-        && (alpha != sp.firstAlpha || depth != sp.firstDepth || sp.firstLoss))
+    if (sp.canPrune && !is_loss(sm.bestValue) && sm.recheck)
     {
         Value bestValue = sm.bestValue;
 
@@ -2414,11 +2593,10 @@ bool Search::Worker::search_split_move(SplitPoint&      sp,
             ss->statScore =
               (973 * int(PieceValue[pos.captured_piece()]) + 124 * *ss->captureEntry) / 128;
         else
-            ss->statScore =
-              (2236 * mainHistory[us][move.raw()]
-               + 1160 * (*(ss - 1)->continuationHistory)[movedPiece][move.to_sq()]
-               + 1082 * (*(ss - 2)->continuationHistory)[movedPiece][move.to_sq()])
-              / 1024;
+            ss->statScore = (2236 * mainHistory[us][move.raw()]
+                             + 1160 * (*(ss - 1)->continuationHistory)[movedPiece][move.to_sq()]
+                             + 1082 * (*(ss - 2)->continuationHistory)[movedPiece][move.to_sq()])
+                          / 1024;
 
         r -= ss->statScore * 429 / 4096;
 
@@ -2434,9 +2612,8 @@ bool Search::Worker::search_split_move(SplitPoint&      sp,
 
     if (depth >= 2)
     {
-        const Depth d =
-          std::max(1, newDepth + std::min(-r / 1024, ss->ply < 2 * rootDepth ? 2 : 0))
-          + node.pvNode;
+        const Depth d = std::max(1, newDepth + std::min(-r / 1024, ss->ply < 2 * rootDepth ? 2 : 0))
+                      + node.pvNode;
 
         ss->reduction = newDepth - d;
         value         = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, d, true);
@@ -2450,8 +2627,7 @@ bool Search::Worker::search_split_move(SplitPoint&      sp,
             newDepth += doDeeperSearch - doShallowerSearch;
 
             if (newDepth > d)
-                value =
-                  -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, newDepth, !node.cutNode);
+                value = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, newDepth, !node.cutNode);
 
             update_continuation_histories(ss, movedPiece, move.to_sq(), 1305);
         }
@@ -2477,14 +2653,15 @@ bool Search::Worker::search_split_move(SplitPoint&      sp,
             {
                 std::lock_guard<std::mutex> lk(sp.mutex);
                 newAlpha = sp.alpha;
+                redo     = sp.early;
             }
-            if (newAlpha == alpha)
+            if (redo || newAlpha == alpha)
                 break;
             alpha = newAlpha;
             value = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, newDepth, true);
         }
 
-        if (value > alpha && !cutoff_above())
+        if (!redo && value > alpha && !cutoff_above())
         {
             (ss + 1)->pv = &pv;
             pv.clear();

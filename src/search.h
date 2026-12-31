@@ -299,7 +299,8 @@ struct SplitNode {
 };
 
 // A node whose remaining moves are shared among the threads of a team (Young Brothers Wait
-// Concept). A node is split after its first move has been searched without a beta cutoff.
+// Concept). A node is split after its first move has been searched without a beta cutoff, or
+// already while it is searched.
 struct SplitPoint {
     static constexpr int StackBefore = 7, StackAfter = 2;
 
@@ -316,22 +317,32 @@ struct SplitPoint {
     SplitPoint* parent;
     SplitNode   node;
     Depth       rootDepth;
-    int         nmpMinPly, moveCnt;
-    bool        canPrune, firstLoss, seekMate;
+    int         nmpMinPly;
+    bool        canPrune, seekMate;
     Value       firstAlpha;
     Depth       firstDepth;
-    Entry       moves[MAX_MOVES];
 
     // Protected by the mutex
     alignas(64) std::mutex mutex;
     bool                open = false;  // Other threads may join
-    int                 next, selDepth;
+    int                 next, moveCnt, selDepth;
+    Entry               moves[MAX_MOVES];
     Depth               depth;
     Value               alpha, bestValue;
     Move                bestMove;
     bool                newPv;
     PVMoves             pv;
     ValueList<Move, 32> quietsSearched, capturesSearched;
+    bool                firstLoss;
+
+    // An early split point is opened before the first move of the node has been searched by the
+    // owner. Until then alpha and bestValue are only assumed: moves that beat alpha have to be
+    // searched again, and the best real score is kept in earlyBest.
+    bool  early;
+    Value earlyBest;
+    u64   nodes;
+    int   firstCnt, redoCnt, prunedCnt;
+    Entry redo[MAX_MOVES], pruned[MAX_MOVES];
 
     // Modified with the mutex locked, but read without it
     std::atomic<int>  helpers{0};
@@ -355,7 +366,7 @@ class Worker {
 
     bool is_mainthread() const { return threadIdx == 0; }
 
-    void set_team(usize size, Depth minSplitDepth);
+    void set_team(usize size, Depth minSplitDepth, bool splitEarlyPv, bool splitEarlyAll);
     bool is_team_leader() const { return threadIdx == teamFirst; }
 
     void ensure_network_replicated();
@@ -398,19 +409,25 @@ class Worker {
         int   moveCount;
         Value alpha, bestValue;
         Depth depth;
+        bool  recheck;  // Whether the move may be pruned now, although it was not at the split
     };
 
     bool        can_split(Depth depth) const;
-    SplitPoint* open_split(Position&        pos,
-                           Stack*           ss,
-                           MovePicker&      mp,
-                           const SplitNode& node,
-                           Value            alpha,
-                           Value&           bestValue,
-                           Move             bestMove,
-                           Depth            depth,
-                           int&             moveCount);
+    SplitPoint* open_split(Position&                pos,
+                           Stack*                   ss,
+                           MovePicker&              mp,
+                           const SplitNode&         node,
+                           Value                    alpha,
+                           Value&                   bestValue,
+                           Move                     bestMove,
+                           Depth                    depth,
+                           int&                     moveCount,
+                           bool                     early,
+                           const SplitPoint::Entry* list    = nullptr,
+                           int                      listCnt = 0);
     void        finish_split(SplitPoint& sp, Position& pos, Stack* ss);
+    void        cancel_split(SplitPoint& sp, Position& pos, Stack* ss);
+    void        join_first_move(SplitPoint& sp, Value alpha, Value bestValue, Move bestMove);
     bool        take_move(SplitPoint& sp, SplitMove& sm);
     bool        prune_move(const Position&  pos,
                            const Stack*     ss,
@@ -426,7 +443,8 @@ class Worker {
                                   Stack*           ss,
                                   PVMoves&         pv,
                                   const SplitMove& sm,
-                                  Value&           value);
+                                  Value&           value,
+                                  bool&            redo);
     SplitPoint* find_split(const SplitPoint* under, SplitMove& sm);
     void        help(SplitPoint& sp, const SplitMove& sm);
     void        help_team();
@@ -475,10 +493,11 @@ class Worker {
     Eval::NNUE::AccumulatorCaches refreshTable;
 
     // The teammates are the threads teamFirst .. teamLast - 1
-    static constexpr int MaxSplits = 8, MaxNestedHelp = 4;
+    static constexpr int MaxSplits = 16, MaxNestedHelp = 4;
 
     usize       teamFirst = 0, teamLast = 1, teamIdx = 0, teamCount = 1;
-    Depth       splitDepth  = MAX_PLY;
+    Depth       splitDepth = MAX_PLY;
+    bool        earlyPv = false, earlyAll = false;
     SplitPoint* activeSplit = nullptr;  // The innermost split point that we are searching under
     int         splitCount = 0, nestedHelp = 0;
 

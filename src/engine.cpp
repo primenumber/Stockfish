@@ -95,7 +95,11 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     options.add("TeamSize", Option(4, 1, 64));
 
     // Nodes of a smaller depth are not split
-    options.add("TeamSplitDepth", Option(8, 4, 64));
+    options.add("TeamSplitDepth", Option(6, 4, 64));
+
+    // Whether PV and all nodes are split before their first move has been searched
+    options.add("TeamEarlyPV", Option(true));
+    options.add("TeamEarlyAll", Option(true));
 
     options.add(  //
       "Hash", Option(16, 1, MaxHashMB, [this](const Option& o) {
