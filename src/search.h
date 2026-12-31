@@ -317,7 +317,7 @@ struct SplitPoint {
     SplitNode   node;
     Depth       rootDepth;
     int         nmpMinPly, moveCnt;
-    bool        canPrune, firstLoss;
+    bool        canPrune, firstLoss, seekMate;
     Value       firstAlpha;
     Depth       firstDepth;
     Entry       moves[MAX_MOVES];

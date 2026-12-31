@@ -1647,7 +1647,7 @@ moves_loop:  // When in check, search starts here
             (capture ? capturesSearched : quietsSearched).push_back(move);
 
         // Share the remaining moves with the team
-        if (can_split(depth) && (PvNode || !bestMove) && !excludedMove && !seekMate)
+        if (can_split(depth) && (PvNode || !bestMove) && !excludedMove)
         {
             const SplitNode node{PvNode,    rootNode,     cutNode,      improving,
                                  ttCapture, bool(ttData.move), beta,    eval,
@@ -2102,6 +2102,7 @@ SplitPoint* Search::Worker::open_split(Position&        pos,
     sp.node       = node;
     sp.rootDepth  = rootDepth;
     sp.nmpMinPly  = nmpMinPly;
+    sp.seekMate   = seekMate;
     sp.canPrune   = canPrune;
     sp.firstAlpha = alpha;
     sp.firstDepth = depth;
@@ -2426,6 +2427,9 @@ bool Search::Worker::search_split_move(SplitPoint&      sp,
 
         if (allNode)
             r += r * 268 / (256 * depth + 286);
+
+        if (seekMate && r > 0)
+            r += (givesCheck ? -r : r) / 4;
     }
 
     if (depth >= 2)
@@ -2577,6 +2581,7 @@ void Search::Worker::help(SplitPoint& sp, const SplitMove& sm) {
     const auto  previousRootDepth = std::exchange(rootDepth, sp.rootDepth);
     const auto  previousMinPly    = std::exchange(nmpMinPly, sp.nmpMinPly);
     const auto  previousSelDepth  = std::exchange(selDepth, 0);
+    const bool  previousSeekMate  = std::exchange(seekMate, sp.seekMate);
     SplitPoint* previousSplit     = std::exchange(activeSplit, &sp);
     const usize previousBase      = accumulatorStack.rebase();
     PVMoves     previousPV;
@@ -2596,6 +2601,7 @@ void Search::Worker::help(SplitPoint& sp, const SplitMove& sm) {
     activeSplit = previousSplit;
     nmpMinPly   = previousMinPly;
     selDepth    = previousSelDepth;
+    seekMate    = previousSeekMate;
     rootDepth   = previousRootDepth;
 
     // From here on the owner may close the split point
