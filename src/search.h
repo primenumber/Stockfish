@@ -340,8 +340,13 @@ struct SplitPoint {
     // searched again, and the best real score is kept in earlyBest.
     bool  early;
     Value earlyBest;
+
+    // Fail highs in the next ply, before the split and by now, and the moves that are in progress
+    int firstCutoffCnt, cutoffCnt, active;
+
     u64   nodes;
-    int   firstCnt, redoCnt, prunedCnt;
+    int   firstCnt, firstPrunedCnt;  // At the time of the split
+    int   redoCnt, prunedCnt;
     Entry redo[MAX_MOVES], pruned[MAX_MOVES];
 
     // Modified with the mutex locked, but read without it
@@ -409,7 +414,8 @@ class Worker {
         int   moveCount;
         Value alpha, bestValue;
         Depth depth;
-        bool  recheck;  // Whether the move may be pruned now, although it was not at the split
+        bool  early;      // Whether the first move was still being searched
+        int   cutoffCnt;  // Of the next ply, for the reduction
     };
 
     bool        can_split(Depth depth) const;
@@ -427,7 +433,8 @@ class Worker {
                            int                      listCnt = 0);
     void        finish_split(SplitPoint& sp, Position& pos, Stack* ss);
     void        cancel_split(SplitPoint& sp, Position& pos, Stack* ss);
-    void        join_first_move(SplitPoint& sp, Value alpha, Value bestValue, Move bestMove);
+    void
+    join_first_move(SplitPoint& sp, Value alpha, Value bestValue, Move bestMove, int cutoffCnt);
     bool        take_move(SplitPoint& sp, SplitMove& sm);
     bool        prune_move(const Position&  pos,
                            const Stack*     ss,

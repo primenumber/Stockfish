@@ -1467,11 +1467,12 @@ moves_loop:  // When in check, search starts here
         // Let the team search the other moves already during the first one, where nothing is
         // expected to cut off. In a PV node this pays only if we know well which value the first
         // move will have. It is then assumed to raise alpha to it, and to reduce the depth.
+        // An all node with a lower bound in the transposition table is rather likely to cut off.
         if (moveCount == 1 && !excludedMove && !is_decisive(alpha)
             && (PvNode ? earlyPv && ttData.bound == BOUND_EXACT && is_valid(ttData.value)
                            && !is_decisive(ttData.value) && ttData.value > alpha
                            && ttData.value < beta - 1
-                       : allNode && earlyAll))
+                       : allNode && earlyAll && !(ttData.move && (ttData.bound & BOUND_LOWER))))
         {
             const Depth d = PvNode && depth > 3 && depth < 12 ? depth - 3 : depth;
 
@@ -1730,7 +1731,7 @@ moves_loop:  // When in check, search starts here
             {
                 sp        = earlySplit;
                 moveCount = earlyMoveCount;
-                join_first_move(*sp, alpha, bestValue, bestMove);
+                join_first_move(*sp, alpha, bestValue, bestMove, (ss + 1)->cutoffCnt);
             }
             else if (earlySplit)
             {
@@ -1743,9 +1744,11 @@ moves_loop:  // When in check, search starts here
                 if (threads.stop.load(std::memory_order_relaxed) || cutoff_above())
                     return VALUE_ZERO;
 
+                assert(earlySplit->firstCnt + earlySplit->firstPrunedCnt <= MAX_MOVES);
+
                 for (int i = 0; i < earlySplit->firstCnt; ++i)
                     list[listCnt++] = earlySplit->moves[i];
-                for (int i = 0; i < earlySplit->prunedCnt; ++i)
+                for (int i = 0; i < earlySplit->firstPrunedCnt; ++i)
                     list[listCnt++] = earlySplit->pruned[i];
                 std::sort(list, list + listCnt,
                           [](const auto& a, const auto& b) { return a.moveCount < b.moveCount; });
@@ -2199,7 +2202,8 @@ SplitPoint* Search::Worker::open_split(Position&                pos,
     // With a single move there is nothing to share
     const bool share = sp.moveCnt > !early;
 
-    sp.firstCnt = sp.moveCnt;
+    sp.firstCnt       = sp.moveCnt;
+    sp.firstPrunedCnt = sp.prunedCnt;
 
     if (share)
     {
@@ -2223,14 +2227,16 @@ SplitPoint* Search::Worker::open_split(Position&                pos,
 
     sp.firstLoss = is_loss(bestValue);
     sp.early     = early;
-    sp.nodes     = 0;
-    sp.next      = 0;
-    sp.alpha     = alpha;
-    sp.depth     = depth;
-    sp.bestValue = bestValue;
-    sp.bestMove  = bestMove;
-    sp.newPv     = false;
-    sp.selDepth  = 0;
+    sp.active    = 0;
+    sp.cutoffCnt = sp.firstCutoffCnt = (ss + 1)->cutoffCnt;
+    sp.nodes                         = 0;
+    sp.next                          = 0;
+    sp.alpha                         = alpha;
+    sp.depth                         = depth;
+    sp.bestValue                     = bestValue;
+    sp.bestMove                      = bestMove;
+    sp.newPv                         = false;
+    sp.selDepth                      = 0;
     sp.quietsSearched.clear();
     sp.capturesSearched.clear();
     sp.cutoff.store(false, std::memory_order_relaxed);
@@ -2254,9 +2260,12 @@ void Search::Worker::cancel_split(SplitPoint& sp, Position& pos, Stack* ss) {
 }
 
 // Tells an early split point the result of the first move, which has not produced a cutoff
-void Search::Worker::join_first_move(SplitPoint& sp, Value alpha, Value bestValue, Move bestMove) {
+void Search::Worker::join_first_move(
+  SplitPoint& sp, Value alpha, Value bestValue, Move bestMove, int cutoffCnt) {
 
     std::lock_guard<std::mutex> lk(sp.mutex);
+
+    sp.cutoffCnt += cutoffCnt - sp.firstCutoffCnt;
 
     sp.early = false;
 
@@ -2327,6 +2336,8 @@ void Search::Worker::finish_split(SplitPoint& sp, Position& pos, Stack* ss) {
     selDepth    = std::max(selDepth, sp.selDepth);
     activeSplit = sp.parent;
     --splitCount;
+
+    (ss + 1)->cutoffCnt = sp.cutoffCnt;
 }
 
 // Takes the next move of the split point. The mutex has to be locked.
@@ -2341,7 +2352,12 @@ bool Search::Worker::take_move(SplitPoint& sp, SplitMove& sm) {
     sm.alpha     = sp.alpha;
     sm.bestValue = sp.bestValue;
     sm.depth     = sp.depth;
-    sm.recheck   = sp.alpha != sp.firstAlpha || sp.depth != sp.firstDepth || sp.firstLoss;
+    sm.early     = sp.early;
+
+    // The reduction grows with the number of fail highs in the next ply. Expect one from each of
+    // the moves before this one that are still in progress.
+    sm.cutoffCnt = sp.cutoffCnt + sp.active + sp.early;
+    ++sp.active;
 
     if (++sp.next == sp.moveCnt && sp.open)
         sp.owner->openSplits.fetch_and(~(1U << (&sp - sp.owner->splitPoints.data())),
@@ -2361,7 +2377,10 @@ void Search::Worker::search_split_moves(SplitPoint& sp, Position& pos, Stack* ss
         const u64  nodeCount = nodes;
         Value      value     = -VALUE_INFINITE;
         bool       redo      = false;
-        const bool searched  = search_split_move(sp, pos, ss, pv, sm, value, redo);
+
+        (ss + 1)->cutoffCnt = sm.cutoffCnt;
+
+        const bool searched = search_split_move(sp, pos, ss, pv, sm, value, redo);
 
         std::lock_guard<std::mutex> lk(sp.mutex);
 
@@ -2370,6 +2389,16 @@ void Search::Worker::search_split_moves(SplitPoint& sp, Position& pos, Stack* ss
             return;
 
         sp.nodes += nodes - nodeCount;
+        sp.cutoffCnt += (ss + 1)->cutoffCnt - sm.cutoffCnt;
+        --sp.active;
+
+        // Like the owner, keep the moves that were pruned before the first one has been finished
+        if (!searched && sp.early)
+            sp.pruned[sp.prunedCnt++] = {sm.move, sm.moveCount};
+
+        // If the first move has turned out to lose, they must not have been pruned
+        if (!searched && sm.early && !sp.early && is_loss(sp.bestValue))
+            redo = true;
 
         if (redo || (sp.early && searched && value > sp.alpha && value < sp.node.beta))
         {
@@ -2379,7 +2408,8 @@ void Search::Worker::search_split_moves(SplitPoint& sp, Position& pos, Stack* ss
                 sm.alpha     = sp.alpha;
                 sm.bestValue = sp.bestValue;
                 sm.depth     = sp.depth;
-                sm.recheck   = true;
+                sm.early     = false;
+                sm.cutoffCnt = sp.cutoffCnt + sp.active++;
                 continue;
             }
 
@@ -2529,11 +2559,12 @@ bool Search::Worker::search_split_move(SplitPoint&      sp,
 
     assert(depth >= 1 && moveCount > 1);
 
-    // The owner has already pruned with the values at the time of the split. Those of a PV node
-    // may have changed, and nothing was pruned while the best score was a loss.
-    if (sp.canPrune && !is_loss(sm.bestValue) && sm.recheck)
+    // The owner has already pruned with the values at the time of the split. Those may have changed
+    // since then, and the histories have learned from the moves that were searched meanwhile.
+    if (sp.canPrune && !is_loss(sm.bestValue))
     {
-        Value bestValue = sm.bestValue;
+        // The best score of an early split is only assumed, and must not be taken for a real one
+        Value bestValue = sm.early ? -VALUE_INFINITE : sm.bestValue;
 
         if ((!ss->inCheck && !pos.capture_stage(move)
              && moveCount > (3 + depth * depth) / (2 - node.improving))
