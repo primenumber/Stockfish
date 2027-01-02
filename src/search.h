@@ -29,7 +29,12 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
+
+#if defined(USE_SSE2)
+    #include <emmintrin.h>
+#endif
 
 #include "history.h"
 #include "misc.h"
@@ -290,6 +295,26 @@ class SearchManager {
     const UpdateContext& updates;
 };
 
+// A lock for the short critical sections of a split point. Unlike std::mutex it does not put the
+// thread to sleep as soon as it is contended, which would take far longer than to wait.
+class SpinLock {
+   public:
+    void lock() {
+        while (locked.exchange(true, std::memory_order_acquire))
+            for (int i = 0; locked.load(std::memory_order_relaxed); ++i)
+                if (i >= 1000)
+                    std::this_thread::yield();  // The owner may have lost its processor
+#if defined(USE_SSE2)
+                else
+                    _mm_pause();
+#endif
+    }
+    void unlock() { locked.store(false, std::memory_order_release); }
+
+   private:
+    std::atomic<bool> locked{false};
+};
+
 // The properties of a split node that do not change while it is searched
 struct SplitNode {
     bool  pvNode, rootNode, cutNode, improving, ttCapture, hasTtMove;
@@ -322,18 +347,16 @@ struct SplitPoint {
     Value       firstAlpha;
     Depth       firstDepth;
 
-    // Protected by the mutex
-    alignas(64) std::mutex mutex;
-    bool                open = false;  // Other threads may join
-    int                 next, moveCnt, selDepth;
-    Entry               moves[MAX_MOVES];
-    Depth               depth;
-    Value               alpha, bestValue;
-    Move                bestMove;
-    bool                newPv;
-    PVMoves             pv;
-    ValueList<Move, 32> quietsSearched, capturesSearched;
-    bool                firstLoss;
+    // Modified with the mutex locked, but read without it. All threads below this split point check
+    // for a cutoff in every node: keep it away from what is modified after every move.
+    std::atomic<bool> cutoff{false};
+
+    // Protected by the mutex, except that helpers is also read without it. What is needed for
+    // every move comes first, in as few cache lines as possible.
+    alignas(64) SpinLock mutex;
+    std::atomic<int> helpers{0};
+    bool             open = false;  // Other threads may join
+    bool             newPv, firstLoss;
 
     // An early split point is opened before the first move of the node has been searched by the
     // owner. Until then alpha and bestValue are only assumed: moves that beat alpha have to be
@@ -341,17 +364,22 @@ struct SplitPoint {
     bool  early;
     Value earlyBest;
 
+    int   next, moveCnt, selDepth;
+    Depth depth;
+    Value alpha, bestValue;
+    Move  bestMove;
+    u64   nodes;
+
     // Fail highs in the next ply, before the split and by now, and the moves that are in progress
     int firstCutoffCnt, cutoffCnt, active;
 
-    u64   nodes;
+    alignas(64) Entry moves[MAX_MOVES];
+    ValueList<Move, 32> quietsSearched, capturesSearched;
+    PVMoves             pv;
+
     int   firstCnt, firstPrunedCnt;  // At the time of the split
     int   redoCnt, prunedCnt;
     Entry redo[MAX_MOVES], pruned[MAX_MOVES];
-
-    // Modified with the mutex locked, but read without it
-    std::atomic<int>  helpers{0};
-    std::atomic<bool> cutoff{false};
 };
 
 // Search::Worker is the class that does the actual search.
@@ -432,6 +460,7 @@ class Worker {
                            const SplitPoint::Entry* list    = nullptr,
                            int                      listCnt = 0);
     void        finish_split(SplitPoint& sp, Position& pos, Stack* ss);
+    void        hide_split(const SplitPoint& sp);
     void        cancel_split(SplitPoint& sp, Position& pos, Stack* ss);
     void
     join_first_move(SplitPoint& sp, Value alpha, Value bestValue, Move bestMove, int cutoffCnt);
@@ -514,6 +543,7 @@ class Worker {
     // Bit i is set while splitPoints[i] may have moves left. On its own cache line, as idle
     // teammates poll it.
     alignas(64) std::atomic<u32> openSplits{0};
+    std::array<std::atomic<u8>, MaxSplits> openDepth{};
 
     friend class Stockfish::ThreadPool;
     friend class SearchManager;

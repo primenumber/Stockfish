@@ -1650,7 +1650,7 @@ moves_loop:  // When in check, search starts here
             u64 effort = team_nodes() - nodeCount;
             if (earlySplit)
             {
-                std::lock_guard<std::mutex> lk(earlySplit->mutex);
+                std::lock_guard<SpinLock> lk(earlySplit->mutex);
                 effort -= std::min(effort, earlySplit->nodes);
             }
 
@@ -2223,7 +2223,7 @@ SplitPoint* Search::Worker::open_split(Position&                pos,
     sp.firstAlpha = alpha;
     sp.firstDepth = depth;
 
-    std::lock_guard<std::mutex> lk(sp.mutex);
+    std::lock_guard<SpinLock> lk(sp.mutex);
 
     sp.firstLoss = is_loss(bestValue);
     sp.early     = early;
@@ -2242,6 +2242,7 @@ SplitPoint* Search::Worker::open_split(Position&                pos,
     sp.cutoff.store(false, std::memory_order_relaxed);
     sp.open = share;
 
+    openDepth[splitCount].store(u8(depth), std::memory_order_relaxed);
     if (share)
         openSplits.fetch_or(1U << splitCount, std::memory_order_relaxed);
 
@@ -2250,11 +2251,17 @@ SplitPoint* Search::Worker::open_split(Position&                pos,
     return &sp;
 }
 
+// Keeps teammates from looking for moves in our own split point
+void Search::Worker::hide_split(const SplitPoint& sp) {
+    openSplits.fetch_and(~(1U << (&sp - splitPoints.data())), std::memory_order_relaxed);
+}
+
 // Closes our own split point without searching the moves that are left
 void Search::Worker::cancel_split(SplitPoint& sp, Position& pos, Stack* ss) {
     {
-        std::lock_guard<std::mutex> lk(sp.mutex);
+        std::lock_guard<SpinLock> lk(sp.mutex);
         sp.cutoff.store(true, std::memory_order_relaxed);
+        hide_split(sp);
     }
     finish_split(sp, pos, ss);
 }
@@ -2263,7 +2270,7 @@ void Search::Worker::cancel_split(SplitPoint& sp, Position& pos, Stack* ss) {
 void Search::Worker::join_first_move(
   SplitPoint& sp, Value alpha, Value bestValue, Move bestMove, int cutoffCnt) {
 
-    std::lock_guard<std::mutex> lk(sp.mutex);
+    std::lock_guard<SpinLock> lk(sp.mutex);
 
     sp.cutoffCnt += cutoffCnt - sp.firstCutoffCnt;
 
@@ -2301,7 +2308,7 @@ void Search::Worker::finish_split(SplitPoint& sp, Position& pos, Stack* ss) {
     SplitMove sm;
     bool      found;
     {
-        std::lock_guard<std::mutex> lk(sp.mutex);
+        std::lock_guard<SpinLock> lk(sp.mutex);
         found = take_move(sp, sm);
     }
     if (found)
@@ -2309,9 +2316,9 @@ void Search::Worker::finish_split(SplitPoint& sp, Position& pos, Stack* ss) {
 
     // From now on nobody can join. There may be moves left if we have been cut off.
     {
-        std::lock_guard<std::mutex> lk(sp.mutex);
+        std::lock_guard<SpinLock> lk(sp.mutex);
         sp.open = false;
-        openSplits.fetch_and(~(1U << (splitCount - 1)), std::memory_order_relaxed);
+        hide_split(sp);
     }
 
     // Until the helpers have finished, help them in turn, but only below this
@@ -2360,8 +2367,7 @@ bool Search::Worker::take_move(SplitPoint& sp, SplitMove& sm) {
     ++sp.active;
 
     if (++sp.next == sp.moveCnt && sp.open)
-        sp.owner->openSplits.fetch_and(~(1U << (&sp - sp.owner->splitPoints.data())),
-                                       std::memory_order_relaxed);
+        sp.owner->hide_split(sp);
     return true;
 }
 
@@ -2382,7 +2388,7 @@ void Search::Worker::search_split_moves(SplitPoint& sp, Position& pos, Stack* ss
 
         const bool searched = search_split_move(sp, pos, ss, pv, sm, value, redo);
 
-        std::lock_guard<std::mutex> lk(sp.mutex);
+        std::lock_guard<SpinLock> lk(sp.mutex);
 
         // The score cannot be trusted after a cutoff here or above
         if (threads.stop.load(std::memory_order_relaxed) || cutoff_above())
@@ -2451,7 +2457,10 @@ void Search::Worker::search_split_moves(SplitPoint& sp, Position& pos, Stack* ss
             }
 
             if (value >= sp.node.beta)
+            {
                 sp.cutoff.store(true, std::memory_order_relaxed);
+                sp.owner->hide_split(sp);
+            }
             else
             {
                 if (sp.depth > 3 && sp.depth < 12 && !is_decisive(value))
@@ -2682,7 +2691,7 @@ bool Search::Worker::search_split_move(SplitPoint&      sp,
         {
             Value newAlpha;
             {
-                std::lock_guard<std::mutex> lk(sp.mutex);
+                std::lock_guard<SpinLock> lk(sp.mutex);
                 newAlpha = sp.alpha;
                 redo     = sp.early;
             }
@@ -2727,8 +2736,22 @@ SplitPoint* Search::Worker::find_split(const SplitPoint* under, SplitMove& sm) {
 
         for (u32 open = mate.openSplits.load(std::memory_order_relaxed); open; open &= open - 1)
         {
-            SplitPoint&                 sp = mate.splitPoints[lsb(open)];
-            std::lock_guard<std::mutex> lk(sp.mutex);
+            const int   idx = lsb(open);
+            SplitPoint& sp  = mate.splitPoints[idx];
+
+            // Idle threads look around all the time: do not disturb the owners with the lock
+            if (!under)
+            {
+                const Depth d = mate.openDepth[idx].load(std::memory_order_relaxed);
+                if (d > bestDepth)
+                {
+                    best      = &sp;
+                    bestDepth = d;
+                }
+                continue;
+            }
+
+            std::lock_guard<SpinLock> lk(sp.mutex);
 
             if (!sp.open || sp.next == sp.moveCnt || sp.cutoff.load(std::memory_order_relaxed)
                 || sp.depth <= bestDepth)
@@ -2750,7 +2773,7 @@ SplitPoint* Search::Worker::find_split(const SplitPoint* under, SplitMove& sm) {
         return nullptr;
 
     // It may have been closed or even reused since then
-    std::lock_guard<std::mutex> lk(best->mutex);
+    std::lock_guard<SpinLock> lk(best->mutex);
 
     if (!best->open)
         return nullptr;
